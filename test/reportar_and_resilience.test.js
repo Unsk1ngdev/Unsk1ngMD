@@ -80,6 +80,30 @@ async function runAsyncTests() {
 
         const retrieved = recentMessagesManager.getMessage({ id: 'test_msg_unique_1' });
         assert.deepStrictEqual(retrieved, { conversation: 'Hola mundo de prueba' }, 'Debe recuperar el payload exacto del mensaje');
+
+        // El messageHandler normaliza mensajes in-place; la segunda add no debe
+        // reemplazar el payload original que conserva wrappers de audio sticker.
+        const originalSoundPayload = {
+            audioStickerMessage: {
+                message: {
+                    stickerMessage: {
+                        fileSha256: Buffer.from('sticker-hash'),
+                        audioMessage: { mediaKey: Buffer.from('audio-key') }
+                    }
+                }
+            }
+        };
+        recentMessagesManager.add({
+            key: { id: 'sound_sticker_preserve_test', remoteJid: '12345@s.whatsapp.net' },
+            message: originalSoundPayload
+        });
+        recentMessagesManager.add({
+            key: { id: 'sound_sticker_preserve_test', remoteJid: '12345@s.whatsapp.net' },
+            message: { stickerMessage: { fileSha256: Buffer.from('sticker-hash') } }
+        });
+        const preservedSoundPayload = recentMessagesManager.getMessage({ id: 'sound_sticker_preserve_test' });
+        assert.ok(preservedSoundPayload.audioStickerMessage?.message?.stickerMessage?.audioMessage,
+            'Una normalización posterior no debe borrar del caché el wrapper 134 ni el audio del mensaje original');
         console.log('  ✅ Prueba 3 superada: getMessage entrega undefined ante ausencia y mensajes reales ante presencia.');
     }
 

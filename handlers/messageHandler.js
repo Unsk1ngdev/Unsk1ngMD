@@ -617,6 +617,17 @@ const handleMessage = async (sock, rawMsg) => {
                 const handledGuess = await guessGameManager.checkAnswer(sock, m);
                 if (handledGuess) return;
             }
+
+            // 7. Completar sesión pendiente de sticker con audio si envía nota de voz directa (sin comando)
+            if (m.type === 'audioMessage' || Boolean(m.message?.audioMessage)) {
+                const audioSticker = require('../lib/audioSticker');
+                const pending = audioSticker.getPendingStickerSession(m.chat, m.sender);
+                if (pending) {
+                    const stcaudioCmd = require('../commands/media/stcaudio');
+                    await stcaudioCmd.completePendingWithAudio(sock, m, pending);
+                    return;
+                }
+            }
             return;
         }
 

@@ -3,6 +3,10 @@
 const assert = require('assert');
 const wmCmd = require('../commands/media/wm');
 const config = require('../config');
+const serializeUtils = require('../lib/serialize');
+const audioStickerUtils = require('../lib/audioSticker');
+const { createAudioStickerReferenceStore, AUDIO_STICKER_REF_TTL_MS } = require('../lib/audioStickerRefs');
+const recentMessagesManager = require('../lib/recentMessages');
 
 console.log('🧪 [TEST] Iniciando pruebas de comando .wm (Sticker Watermark)...');
 
@@ -123,6 +127,235 @@ async function runAsyncTests() {
     assert(strEmpty.includes('Alexander'), 'Debe contener el nombre del usuario en los metadatos');
     assert(!strEmpty.includes('Unknown Codex'), 'NO debe contener "Unknown Codex" cuando se ejecuta sin texto');
     console.log('  ✅ Prueba 5 superada: Sin texto usa el nombre del usuario y no "Unknown Codex".');
+
+    // 6. Un sticker con audio conserva su audio al actualizar el pack y el autor
+    const originalDownload = serializeUtils.downloadMediaMessage;
+    const originalSendAudioSticker = audioStickerUtils.sendAudioSticker;
+    const originalOpusAudio = Buffer.from('audio original del sticker');
+    let audioDownloadInput = null;
+    let audioStickerSend = null;
+    let sentAsPlainSticker = false;
+    let sentAudioWarning = false;
+
+    serializeUtils.downloadMediaMessage = async (message) => {
+        audioDownloadInput = message;
+        return originalOpusAudio;
+    };
+    audioStickerUtils.sendAudioSticker = async (sock, chat, options) => {
+        audioStickerSend = { sock, chat, options };
+    };
+
+    try {
+        const audioStickerMessage = {
+            audioStickerMessage: {
+                message: {
+                    stickerMessage: {
+                        isAnimated: true,
+                        audioMessage: { url: 'https://media.test/sound.ogg' }
+                    }
+                }
+            }
+        };
+        const sock = {
+            user: { id: '12345@s.whatsapp.net' },
+            sendMessage: async (jid, content) => {
+                if (content.sticker) sentAsPlainSticker = true;
+                if (content.text?.includes('no pude recuperarlo')) sentAudioWarning = true;
+                return { key: { id: 'msg_sound_sticker' } };
+            }
+        };
+        const serializedMessage = serializeUtils.serialize(sock, {
+            key: {
+                id: 'command-message',
+                remoteJid: '12345@s.whatsapp.net',
+                participant: '12345@s.whatsapp.net',
+                fromMe: false
+            },
+            message: {
+                extendedTextMessage: {
+                    text: '.wm Mi Pack | Mi Autor',
+                    contextInfo: {
+                        stanzaId: 'sound-sticker-message',
+                        participant: '12345@s.whatsapp.net',
+                        quotedMessage: audioStickerMessage
+                    }
+                }
+            }
+        });
+        assert.strictEqual(serializedMessage.quoted.type, 'stickerMessage', 'El serializador normaliza el tipo de sticker con audio');
+        assert.strictEqual(serializedMessage.quoted.isAudioSticker, true, 'El serializador debe conservar que el citado tenía audioStickerMessage');
+        serializedMessage.quoted.download = async () => realWebp;
+
+        // El contexto original del comando es la fuente final si el objeto quoted llega reducido.
+        serializedMessage.quoted.isAudioSticker = false;
+        serializedMessage.quoted.stickerMessage = undefined;
+        serializedMessage.quoted.audioMessage = undefined;
+        serializedMessage.quoted.message = { stickerMessage: { mimetype: 'image/webp', isAnimated: true } };
+
+        await wmCmd.execute({
+            sock,
+            m: serializedMessage,
+            text: 'Mi Pack | Mi Autor'
+        });
+    } finally {
+        serializeUtils.downloadMediaMessage = originalDownload;
+        audioStickerUtils.sendAudioSticker = originalSendAudioSticker;
+    }
+
+    assert(audioStickerSend, 'Debe reenviar los stickers con audio usando el flujo existente de audio sticker');
+    assert.strictEqual(audioDownloadInput?.audioMessage?.url, 'https://media.test/sound.ogg', 'Debe descargar el audio anidado del sticker citado');
+    assert.strictEqual(audioStickerSend.options.audioBuffer, originalOpusAudio, 'Debe conservar el audio original');
+    assert.strictEqual(audioStickerSend.options.isAnimated, true, 'Debe conservar la animación del sticker');
+    assert(audioStickerSend.options.stickerBuffer.toString('utf-8').includes('Mi Pack'), 'Debe aplicar el pack solicitado al sticker con audio');
+    assert(audioStickerSend.options.stickerBuffer.toString('utf-8').includes('Mi Autor'), 'Debe aplicar el autor solicitado al sticker con audio');
+    assert.strictEqual(sentAsPlainSticker, false, 'No debe perder el audio enviándolo como sticker normal');
+    assert.strictEqual(sentAudioWarning, false, 'No debe avisar fallo si el envío con audio sí funcionó');
+    console.log('  ✅ Prueba 6 superada: .wm conserva el audio y actualiza pack/autor en stickers con sonido.');
+
+    // 7. Si la cita solo trae stickerMessage, recuperar audio por fileSha256 del original
+    const cachedRefs = createAudioStickerReferenceStore();
+    const cachedStickerHash = Buffer.alloc(32, 42);
+    const cachedAudio = {
+        url: 'https://media.test/cached-sound.ogg',
+        mediaKey: Buffer.alloc(32, 43),
+        fileSha256: Buffer.alloc(32, 44),
+        fileEncSha256: Buffer.alloc(32, 45),
+        fileLength: 4321,
+        seconds: 4,
+        mimetype: 'audio/ogg; codecs=opus',
+        mediaKeyTimestamp: 3000
+    };
+    cachedRefs.captureMessage({
+        key: { id: 'cached-source' },
+        message: {
+            audioStickerMessage: {
+                message: {
+                    stickerMessage: {
+                        fileSha256: cachedStickerHash,
+                        mimetype: 'image/webp',
+                        isAnimated: true,
+                        audioMessage: cachedAudio
+                    }
+                }
+            }
+        }
+    });
+
+    const originalDownloadForHash = serializeUtils.downloadMediaMessage;
+    const originalSendForHash = audioStickerUtils.sendAudioSticker;
+    let sentCachedAudio = null;
+    let cachedDownloadInput = null;
+    serializeUtils.downloadMediaMessage = async ({ audioMessage }) => {
+        cachedDownloadInput = audioMessage;
+        return originalOpusAudio;
+    };
+    audioStickerUtils.sendAudioSticker = async (sock, chat, options) => {
+        sentCachedAudio = options;
+        return null;
+    };
+    try {
+        await wmCmd.execute({
+            sock: { sendMessage: async () => ({ key: { id: 'wm_cached' } }) },
+            m: {
+                chat: '12345@s.whatsapp.net',
+                pushName: 'Alexander',
+                type: 'extendedTextMessage',
+                quoted: {
+                    id: 'cached-source',
+                    type: 'stickerMessage',
+                    message: { stickerMessage: { fileSha256: cachedStickerHash, mimetype: 'image/webp' } },
+                    download: async () => realWebp
+                },
+                react: async () => {}
+            },
+            text: 'Mi Pack | Mi Autor',
+            audioStickerReferenceStore: cachedRefs
+        });
+    } finally {
+        serializeUtils.downloadMediaMessage = originalDownloadForHash;
+        audioStickerUtils.sendAudioSticker = originalSendForHash;
+    }
+    assert.strictEqual(sentCachedAudio?.audioBuffer, originalOpusAudio, 'Debe usar el almacén cuando la cita solo contiene la parte visual');
+    assert.deepStrictEqual(cachedDownloadInput.mediaKey, cachedAudio.mediaKey, 'Debe reconstruir las claves binarias al recuperar la referencia');
+    assert.strictEqual(sentCachedAudio.isAnimated, true, 'Debe conservar el estado animado del sticker registrado');
+    console.log('  ✅ Prueba 7 superada: Recuperación del audio por huella cuando quotedMessage solo trae stickerMessage.');
+
+    // 8. Si el índice por huella no existe, recuperar el original conservado por stanzaId
+    const recentSoundId = 'wm_recent_original_sound';
+    const recentAudio = { url: 'https://media.test/recent.ogg', mimetype: 'audio/ogg; codecs=opus', seconds: 3 };
+    recentMessagesManager.add({
+        key: { id: recentSoundId, remoteJid: '12345@s.whatsapp.net' },
+        message: { audioStickerMessage: { message: { stickerMessage: { audioMessage: recentAudio } } } }
+    });
+    recentMessagesManager.add({
+        key: { id: recentSoundId, remoteJid: '12345@s.whatsapp.net' },
+        message: { stickerMessage: { mimetype: 'image/webp' } }
+    });
+
+    const originalRecentDownload = serializeUtils.downloadMediaMessage;
+    const originalRecentSend = audioStickerUtils.sendAudioSticker;
+    let recentAudioSent = false;
+    serializeUtils.downloadMediaMessage = async () => originalOpusAudio;
+    audioStickerUtils.sendAudioSticker = async () => { recentAudioSent = true; };
+    try {
+        await wmCmd.execute({
+            sock: { sendMessage: async () => ({ key: { id: 'wm_recent_fallback' } }) },
+            m: {
+                chat: '12345@s.whatsapp.net',
+                type: 'extendedTextMessage',
+                quoted: {
+                    id: recentSoundId,
+                    type: 'stickerMessage',
+                    message: { stickerMessage: { mimetype: 'image/webp' } },
+                    download: async () => realWebp
+                },
+                react: async () => {}
+            },
+            text: '',
+            audioStickerReferenceStore: createAudioStickerReferenceStore()
+        });
+    } finally {
+        serializeUtils.downloadMediaMessage = originalRecentDownload;
+        audioStickerUtils.sendAudioSticker = originalRecentSend;
+    }
+    assert.strictEqual(recentAudioSent, true, 'Debe recuperar el wrapper 134 del mensaje original guardado antes de normalizar');
+    console.log('  ✅ Prueba 8 superada: Recuperación del mensaje original por stanzaId tras normalización.');
+
+    // 9. Una referencia vencida conserva el camino antiguo y avisa sin intentar audio viejo
+    let clockNow = 1000;
+    const expiredRefs = createAudioStickerReferenceStore({ now: () => clockNow });
+    const expiredHash = Buffer.alloc(32, 46);
+    expiredRefs.rememberSticker({ fileSha256: expiredHash }, cachedAudio, false, 'expired-source');
+    clockNow += AUDIO_STICKER_REF_TTL_MS + 1;
+    let fallbackStickerSent = false;
+    let expirationNotice = '';
+    await wmCmd.execute({
+        sock: {
+            sendMessage: async (jid, content) => {
+                if (content.sticker) fallbackStickerSent = true;
+                expirationNotice = content.text || expirationNotice;
+                return { key: { id: 'wm_expired' } };
+            }
+        },
+        m: {
+            chat: '12345@s.whatsapp.net',
+            type: 'extendedTextMessage',
+            quoted: {
+                id: 'expired-source',
+                type: 'stickerMessage',
+                message: { stickerMessage: { fileSha256: expiredHash, mimetype: 'image/webp' } },
+                download: async () => realWebp
+            },
+            react: async () => {}
+        },
+        text: '',
+        audioStickerReferenceStore: expiredRefs
+    });
+    assert.strictEqual(fallbackStickerSent, true, 'Si la referencia expiró, debe enviar el sticker por la ruta antigua');
+    assert(expirationNotice.includes('Reenvíalo') && expirationNotice.includes('20 minutos'), 'Debe avisar que la referencia venció');
+    cachedRefs.dispose();
+    expiredRefs.dispose();
+    console.log('  ✅ Prueba 9 superada: Referencia expirada no se reutiliza y se informa al usuario.');
 }
 
 runAsyncTests().then(() => {

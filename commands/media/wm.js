@@ -1,8 +1,19 @@
 'use strict';
 
-const { writeExif, imageToSticker, videoToSticker } = require('../../lib/media');
+const mediaUtils = require('../../lib/media');
+const serializeUtils = require('../../lib/serialize');
+const audioStickerUtils = require('../../lib/audioSticker');
+const audioStickerRefs = require('../../lib/audioStickerRefs');
+const recentMessagesManager = require('../../lib/recentMessages');
 const config = require('../../config');
 const logger = require('../../lib/logger');
+
+function containsAudioStickerEnvelope(value, seen = new Set()) {
+    if (!value || typeof value !== 'object' || seen.has(value)) return false;
+    seen.add(value);
+    if (Object.prototype.hasOwnProperty.call(value, 'audioStickerMessage')) return true;
+    return Object.values(value).some(child => containsAudioStickerEnvelope(child, seen));
+}
 
 module.exports = {
     name: 'wm',
@@ -11,7 +22,7 @@ module.exports = {
     desc: 'Cambia o crea la marca de agua de un sticker con tu nombre de usuario y frase personalizada',
     usage: '.wm [frase] o .wm [pack | autor] (respondiendo a sticker, imagen o video corto)',
 
-    execute: async ({ sock, m, text }) => {
+    execute: async ({ sock, m, text, audioStickerReferenceStore = audioStickerRefs }) => {
         const jid = m.chat;
 
         // 1. Determinar tipo de multimedia
@@ -86,7 +97,81 @@ module.exports = {
 
         await m.react?.('⏳');
 
+        let warnAudioUnavailable = false;
         try {
+            const rawQuotedMessage = m.message?.[m.type]?.contextInfo?.quotedMessage;
+            const quotedContent = {
+                quotedSticker: quoted?.stickerMessage,
+                quotedMessage: quoted?.message,
+                rawQuotedMessage
+            };
+            const quotedStickerMessage = isSticker
+                ? audioStickerReferenceStore.extractStickerMessage(quotedContent)
+                : null;
+            let audioStickerParts = isSticker
+                ? audioStickerReferenceStore.extractAudioStickerParts(quotedContent)
+                : null;
+            let referenceStatus = { status: 'missing' };
+
+            if (isSticker && !audioStickerParts && quotedStickerMessage) {
+                referenceStatus = audioStickerReferenceStore.getBySticker(quotedStickerMessage);
+                if (referenceStatus.status === 'found') {
+                    audioStickerParts = {
+                        stickerMessage: quotedStickerMessage,
+                        audioMessage: referenceStatus.audioMessage,
+                        isAnimated: referenceStatus.isAnimated
+                    };
+                }
+            }
+
+            if (isSticker && !audioStickerParts && quoted?.id) {
+                const byMessageId = audioStickerReferenceStore.getByMessageId(quoted.id);
+                if (byMessageId.status === 'found') {
+                    referenceStatus = byMessageId;
+                    audioStickerParts = {
+                        stickerMessage: quotedStickerMessage,
+                        audioMessage: byMessageId.audioMessage,
+                        isAnimated: byMessageId.isAnimated
+                    };
+                } else if (byMessageId.status === 'expired') {
+                    referenceStatus = byMessageId;
+                }
+            }
+
+            if (isSticker && !audioStickerParts && referenceStatus.status !== 'expired' && quoted?.id) {
+                const originalMessage = recentMessagesManager.getMessage({ id: quoted.id });
+                const originalParts = audioStickerReferenceStore.extractAudioStickerParts(originalMessage);
+                if (originalParts) {
+                    audioStickerParts = {
+                        ...originalParts,
+                        isAnimated: Boolean(originalParts.stickerMessage.isAnimated)
+                    };
+                }
+            }
+
+            const hasAudioStickerEnvelope = Boolean(
+                quoted?.isAudioSticker ||
+                quoted?.type === 'audioStickerMessage' ||
+                containsAudioStickerEnvelope(quoted?.message) ||
+                containsAudioStickerEnvelope(rawQuotedMessage)
+            );
+            console.log('[WM] Diagnóstico de sticker citado:', JSON.stringify({
+                quotedType: quoted?.type || null,
+                stanzaId: quoted?.id || null,
+                isAudioSticker: Boolean(quoted?.isAudioSticker),
+                hasAudioStickerEnvelope,
+                audioFound: Boolean(audioStickerParts),
+                referenceStatus: referenceStatus.status,
+                stickerHashFound: Boolean(quotedStickerMessage?.fileSha256),
+                stickerHashPrefix: quotedStickerMessage?.fileSha256
+                    ? audioStickerReferenceStore.normalizeStickerHash(quotedStickerMessage.fileSha256)?.slice(0, 10)
+                    : null,
+                quotedKeys: Object.keys(quoted?.message || {}),
+                rawQuotedKeys: Object.keys(rawQuotedMessage || {})
+            }));
+
+            warnAudioUnavailable = (!audioStickerParts && hasAudioStickerEnvelope) || referenceStatus.status === 'expired';
+
             // 3. Descargar el buffer multimedia
             const mediaBuffer = quoted ? await quoted.download() : await m.download();
             if (!mediaBuffer || mediaBuffer.length === 0) {
@@ -101,25 +186,65 @@ module.exports = {
             // 4. Procesar según el tipo
             if (isSticker) {
                 // Re-empaquetar sticker existente (conserva animaciones si es animado)
-                stickerBuffer = await writeExif(mediaBuffer, { packname, author });
+                stickerBuffer = await mediaUtils.writeExif(mediaBuffer, { packname, author });
             } else if (isImage) {
-                stickerBuffer = await imageToSticker(mediaBuffer, { packname, author });
+                stickerBuffer = await mediaUtils.imageToSticker(mediaBuffer, { packname, author });
             } else if (isVideo) {
-                stickerBuffer = await videoToSticker(mediaBuffer, { packname, author });
+                stickerBuffer = await mediaUtils.videoToSticker(mediaBuffer, { packname, author });
             }
 
             if (!stickerBuffer) {
                 throw new Error('No se pudo generar el buffer final del sticker.');
             }
 
-            // 5. Enviar el sticker resultante
-            await sock.sendMessage(jid, {
-                sticker: stickerBuffer
-            }, { quoted: m });
+            // 5. Los stickers con audio usan el emisor ya existente para conservar el audio.
+            if (audioStickerParts) {
+                try {
+                    console.log('[WM] Audio recuperado; descargando y reenviando como sticker con sonido.');
+                    const audioBuffer = await serializeUtils.downloadMediaMessage({
+                        audioMessage: audioStickerParts.audioMessage
+                    });
+                    if (!audioBuffer || audioBuffer.length === 0) {
+                        throw new Error('La referencia del audio no devolvió datos.');
+                    }
+                    if (audioBuffer.length >= 1024 * 1024 || Number(audioStickerParts.audioMessage.seconds || 0) > 10) {
+                        throw new Error('El audio citado excede el límite de 10 segundos o 1 MB.');
+                    }
+
+                    const sentMessage = await audioStickerUtils.sendAudioSticker(sock, jid, {
+                        stickerBuffer,
+                        audioBuffer,
+                        audioSeconds: Number(audioStickerParts.audioMessage.seconds || 0),
+                        isAnimated: Boolean(audioStickerParts.isAnimated ?? audioStickerParts.stickerMessage.isAnimated),
+                        expiration: audioStickerUtils.getEphemeralExpiration(m)
+                    });
+                    audioStickerReferenceStore.captureMessage({
+                        key: sentMessage?.key,
+                        message: sentMessage?.message
+                    });
+                    warnAudioUnavailable = false;
+                    console.log(`[WM] Sticker con sonido enviado; audio=${audioBuffer.length} bytes.`);
+                } catch (audioError) {
+                    warnAudioUnavailable = true;
+                    console.error('[WM] No pude recuperar/enviar el audio; usaré el envío normal de sticker:', audioError);
+                    await sock.sendMessage(jid, { sticker: stickerBuffer }, { quoted: m });
+                }
+            } else {
+                await sock.sendMessage(jid, {
+                    sticker: stickerBuffer
+                }, { quoted: m });
+            }
+
+            if (warnAudioUnavailable) {
+                await sock.sendMessage(jid, {
+                    text: 'Este sticker puede tener sonido, pero no pude recuperarlo. Reenvíalo y responde con .wm dentro de 20 minutos.'
+                }, { quoted: m });
+            }
 
             await m.react?.('✅');
 
         } catch (err) {
+            console.error('[WM ERROR] Falló el procesamiento del sticker:', err);
             logger.error('[WM ERROR]:', err.message);
             await m.react?.('❌');
             await sock.sendMessage(jid, {

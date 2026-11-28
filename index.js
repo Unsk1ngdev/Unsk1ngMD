@@ -1,4 +1,5 @@
 require('./lib/preflight')();
+require('./lib/protoPatch').ensureAudioStickerProto();
 const stalkearManager = require('./lib/stalkear');
 const {
     default: makeWASocket,
@@ -27,6 +28,7 @@ const antispamMiddleware = require('./middlewares/antispam');
 const { ensureYtdlp } = require('./lib/ytdlp');
 const connectionManager = require('./lib/connectionManager');
 const recentMessagesManager = require('./lib/recentMessages');
+const audioStickerRefs = require('./lib/audioStickerRefs');
 const userNames = require('./lib/userNames');
 
 // Marca de tiempo de arranque del proceso del bot (en segundos)
@@ -418,6 +420,24 @@ const startBot = async () => {
                 // para evitar ráfagas de comandos obsoletos, saturación de la terminal y bloqueos al reconectar
                 if (msgSec > 0 && (msgSec < (botStartTime - 5) || (nowSec - msgSec) > 60)) {
                     continue;
+                }
+
+                // Capturar la referencia antes de normalizar o enrutar. No descarga ni guarda el audio.
+                const incomingAudioSticker = audioStickerRefs.extractAudioStickerParts(rawMsg.message);
+                if (audioStickerRefs.captureMessage(rawMsg)) {
+                    console.log('[AUDIO-STICKER-REFS] Referencia temporal guardada:', JSON.stringify({
+                        messageId: rawMsg.key?.id || null,
+                        stickerHashPrefix: incomingAudioSticker?.stickerMessage?.fileSha256
+                            ? audioStickerRefs.normalizeStickerHash(incomingAudioSticker.stickerMessage.fileSha256)?.slice(0, 10)
+                            : null
+                    }));
+                } else if (incomingAudioSticker) {
+                    console.error('[AUDIO-STICKER-REFS] El mensaje contenía audio sticker, pero no se pudo guardar su referencia:', JSON.stringify({
+                        stickerHashFound: Boolean(incomingAudioSticker.stickerMessage.fileSha256),
+                        messageId: rawMsg.key?.id || null,
+                        audioReferenceFields: Object.keys(incomingAudioSticker.audioMessage || {}),
+                        messageIdFound: Boolean(rawMsg.key?.id)
+                    }));
                 }
 
                 // Middleware Anti-Spam: Filtro de ráfagas con advertencia, borrado y modo expulsión opcional (.antispam / .antispamkick)

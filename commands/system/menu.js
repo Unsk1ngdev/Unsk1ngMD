@@ -224,6 +224,8 @@ module.exports = {
                 title: 'STICKER & MEDIA MENU',
                 cmds: [
                     'sticker',
+                    'stcaudio',
+                    'stickeraudio',
                     'anticolong',
                     'gif',
                     'togif',

@@ -34,6 +34,7 @@ nsfw.json
 database/groups.json
 database/settings.json
 database/recentMessages.json
+database/audioStickerRefs.json
 database/economy.json
 database/missions.json
 database/userNames.json
