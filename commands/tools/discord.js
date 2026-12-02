@@ -248,15 +248,14 @@ module.exports = {
 
             const msg = cardSections.filter(Boolean).join('\n');
 
-            // Enviar con imagen del avatar por defecto
+            // Enviar avatar por defecto (si está disponible) y luego la tarjeta en texto normal
             try {
                 const imgRes = await fetch(defaultAvatarUrl, { signal: AbortSignal.timeout(5000) });
                 if (imgRes.ok) {
                     const imgBuffer = Buffer.from(await imgRes.arrayBuffer());
-                    if (typeof m.react === 'function') await m.react('🎮');
-                    return await sock.sendMessage(jid, {
+                    await sock.sendMessage(jid, {
                         image: imgBuffer,
-                        caption: msg
+                        caption: `🎮 *Discord ID:* \`${cleanId}\``
                     }, { quoted: m });
                 }
             } catch (_) {}
@@ -401,16 +400,16 @@ module.exports = {
 
         const msg = cardSections.filter(Boolean).join('\n');
 
-        // Enviar con imagen del avatar en máxima calidad si está disponible
+        // Enviar primero el avatar (si está disponible) y luego la tarjeta como texto normal
+        // para evitar que WhatsApp iOS encoja el ancho del caption dentro de la burbuja de imagen
         if (avatarUrl) {
             try {
                 const imgRes = await fetch(avatarUrl, { signal: AbortSignal.timeout(7000) });
                 if (imgRes.ok) {
                     const imgBuffer = Buffer.from(await imgRes.arrayBuffer());
-                    if (typeof m.react === 'function') await m.react('🎮');
-                    return await sock.sendMessage(jid, {
+                    await sock.sendMessage(jid, {
                         image: imgBuffer,
-                        caption: msg
+                        caption: `🎮 *${userTag}*`
                     }, { quoted: m });
                 }
             } catch (_) {}

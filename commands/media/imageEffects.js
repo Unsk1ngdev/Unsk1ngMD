@@ -2,13 +2,86 @@
 
 const sharp = require('../../lib/sharp');
 const axios = require('axios');
+const userNames = require('../../lib/userNames');
 
 /**
- * Normaliza cualquier JID
+ * Limpia el sufijo de dispositivo (:1, :2) preservando el dominio (@lid o @s.whatsapp.net)
  */
-function cleanJid(id) {
+function normalizeJid(id) {
     if (!id) return '';
-    return id.replace(/:.*@/, '@').split('@')[0] + '@s.whatsapp.net';
+    return String(id).trim().replace(/:\d+@/, '@');
+}
+
+/**
+ * Resuelve todos los JIDs candidatos (@s.whatsapp.net y @lid) para un objetivo dado
+ */
+async function resolveCandidateJids(sock, m, rawTarget) {
+    const clean = normalizeJid(rawTarget);
+    if (!clean) return [];
+
+    const candidates = new Set();
+
+    if (clean.endsWith('@s.whatsapp.net')) {
+        candidates.add(clean);
+        return Array.from(candidates);
+    }
+
+    if (clean.endsWith('@lid')) {
+        const targetUser = clean.split('@')[0];
+
+        // 1. Caché local LID -> teléfono
+        try {
+            const phone = userNames.getPhoneByLid(clean);
+            if (phone) {
+                const digits = String(phone).replace(/[^0-9]/g, '');
+                if (digits.length >= 7) candidates.add(`${digits}@s.whatsapp.net`);
+            }
+        } catch (_) {}
+
+        // 2. Mapeo interno de Baileys (si está disponible)
+        try {
+            if (typeof sock.signalRepository?.lidMapping?.getPNForLID === 'function') {
+                const pn = await sock.signalRepository.lidMapping.getPNForLID(clean);
+                if (pn) {
+                    const normPn = normalizeJid(pn);
+                    if (normPn.endsWith('@s.whatsapp.net')) candidates.add(normPn);
+                }
+            }
+        } catch (_) {}
+
+        // 3. Metadatos del grupo actual para traducir LID -> JID real
+        if (m.isGroup && m.chat && typeof sock.groupMetadata === 'function') {
+            try {
+                const meta = await sock.groupMetadata(m.chat);
+                const participant = (meta?.participants || []).find((p) => {
+                    const ids = [p.id, p.lid, p.jid].filter(Boolean).map((x) => normalizeJid(x).split('@')[0]);
+                    return ids.includes(targetUser);
+                });
+                if (participant) {
+                    for (const field of [participant.jid, participant.id, participant.phoneNumber]) {
+                        if (!field) continue;
+                        const norm = normalizeJid(field);
+                        if (norm.endsWith('@s.whatsapp.net')) {
+                            candidates.add(norm);
+                        } else if (/^\d{7,15}$/.test(norm)) {
+                            candidates.add(`${norm}@s.whatsapp.net`);
+                        }
+                    }
+                }
+            } catch (_) {}
+        }
+
+        // 4. El propio @lid como último recurso (algunas versiones de Baileys lo aceptan directo)
+        candidates.add(clean);
+        return Array.from(candidates);
+    }
+
+    // Si solo son dígitos
+    const digits = clean.replace(/[^0-9]/g, '');
+    if (digits.length >= 7) {
+        candidates.add(`${digits}@s.whatsapp.net`);
+    }
+    return Array.from(candidates);
 }
 
 /**
@@ -16,35 +89,47 @@ function cleanJid(id) {
  */
 async function getTargetImageBuffer(sock, m) {
     // 1. Imagen citada o adjunta
-    if (m.quoted && (m.quoted.type === 'imageMessage' || m.quoted.mtype === 'imageMessage')) {
+    if (m.quoted && (m.quoted.type === 'imageMessage' || m.quoted.mtype === 'imageMessage' || m.quoted.message?.imageMessage)) {
         try {
-            return await m.quoted.download();
+            const buf = await m.quoted.download();
+            if (buf && buf.length > 0) return buf;
         } catch (_) {}
     }
-    if (m.type === 'imageMessage' || m.mtype === 'imageMessage') {
+    if (m.type === 'imageMessage' || m.mtype === 'imageMessage' || m.message?.imageMessage) {
         try {
-            return await m.download();
+            const buf = await m.download();
+            if (buf && buf.length > 0) return buf;
         } catch (_) {}
     }
 
-    // 2. Foto de perfil de usuario mencionado o remitente
-    let targetJid = null;
-    if (m.mentionedJid && m.mentionedJid.length > 0) {
-        targetJid = cleanJid(m.mentionedJid[0]);
-    } else if (m.quoted && m.quoted.sender) {
-        targetJid = cleanJid(m.quoted.sender);
+    // 2. Foto de perfil de usuario mencionado, citado o remitente
+    const mentioned = m.mentionedJid?.length
+        ? m.mentionedJid
+        : (m.message?.[m.type]?.contextInfo?.mentionedJid || []);
+
+    let rawTarget = null;
+    if (mentioned.length > 0) {
+        rawTarget = mentioned[0];
+    } else if (m.quoted && (m.quoted.sender || m.quoted.participant)) {
+        rawTarget = m.quoted.sender || m.quoted.participant;
     } else {
-        targetJid = cleanJid(m.sender);
+        rawTarget = m.sender;
     }
 
-    if (targetJid) {
-        try {
-            const ppUrl = await sock.profilePictureUrl(targetJid, 'image').catch(() => null);
-            if (ppUrl) {
-                const res = await axios.get(ppUrl, { responseType: 'arraybuffer', timeout: 8000 });
-                return Buffer.from(res.data);
-            }
-        } catch (_) {}
+    const candidates = await resolveCandidateJids(sock, m, rawTarget);
+
+    for (const candidateJid of candidates) {
+        for (const quality of ['image', 'preview']) {
+            try {
+                const ppUrl = await sock.profilePictureUrl(candidateJid, quality).catch(() => null);
+                if (ppUrl) {
+                    const res = await axios.get(ppUrl, { responseType: 'arraybuffer', timeout: 8000 });
+                    if (res.data && res.data.byteLength > 0) {
+                        return Buffer.from(res.data);
+                    }
+                }
+            } catch (_) {}
+        }
     }
 
     return null;
