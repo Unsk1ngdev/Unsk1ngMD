@@ -3,8 +3,10 @@
 const assert = require('assert');
 const wmCmd = require('../commands/media/wm');
 const config = require('../config');
+const mediaUtils = require('../lib/media');
 const serializeUtils = require('../lib/serialize');
 const audioStickerUtils = require('../lib/audioSticker');
+const audioStickerReferenceStore = require('../lib/audioStickerRefs');
 const { createAudioStickerReferenceStore, AUDIO_STICKER_REF_TTL_MS } = require('../lib/audioStickerRefs');
 const recentMessagesManager = require('../lib/recentMessages');
 
@@ -61,6 +63,19 @@ async function runAsyncTests() {
             background: { r: 255, g: 0, b: 0, alpha: 1 }
         }
     }).webp().toBuffer();
+
+    const offsetBacking = Buffer.concat([Buffer.from([1, 2, 3]), realWebp, Buffer.from([4, 5])]);
+    const offsetWebp = offsetBacking.subarray(3, 3 + realWebp.length);
+    const exifOffsetResult = await mediaUtils.writeExif(offsetWebp, { packname: 'Offset check', strict: true });
+    assert.strictEqual(exifOffsetResult.toString('ascii', 0, 4), 'RIFF', 'writeExif debe leer un WebP con byteOffset distinto de cero');
+    assert.strictEqual(exifOffsetResult.toString('ascii', 8, 12), 'WEBP', 'writeExif debe preservar el formato WebP al normalizar el buffer');
+    console.log('  ✅ Prueba adicional: writeExif admite buffers WebP con byteOffset distinto de cero.');
+    await assert.rejects(
+        mediaUtils.writeExif(Buffer.from('not-a-webp'), { strict: true }),
+        /header/i,
+        'writeExif debe propagar el error cuando se solicita modo estricto'
+    );
+    console.log('  ✅ Prueba adicional: writeExif estricto no oculta una cabecera inválida.');
 
     const mockSockSticker = {
         sendMessage: async (jid, content) => {
@@ -321,7 +336,7 @@ async function runAsyncTests() {
     assert.strictEqual(recentAudioSent, true, 'Debe recuperar el wrapper 134 del mensaje original guardado antes de normalizar');
     console.log('  ✅ Prueba 8 superada: Recuperación del mensaje original por stanzaId tras normalización.');
 
-    // 9. Una referencia vencida conserva el camino antiguo y avisa sin intentar audio viejo
+    // 9. Una referencia que superó el TTL sigue disponible para intentar descargar su audio
     let clockNow = 1000;
     const expiredRefs = createAudioStickerReferenceStore({ now: () => clockNow });
     const expiredHash = Buffer.alloc(32, 46);
@@ -329,33 +344,282 @@ async function runAsyncTests() {
     clockNow += AUDIO_STICKER_REF_TTL_MS + 1;
     let fallbackStickerSent = false;
     let expirationNotice = '';
-    await wmCmd.execute({
-        sock: {
-            sendMessage: async (jid, content) => {
-                if (content.sticker) fallbackStickerSent = true;
-                expirationNotice = content.text || expirationNotice;
-                return { key: { id: 'wm_expired' } };
-            }
-        },
-        m: {
-            chat: '12345@s.whatsapp.net',
-            type: 'extendedTextMessage',
-            quoted: {
-                id: 'expired-source',
-                type: 'stickerMessage',
-                message: { stickerMessage: { fileSha256: expiredHash, mimetype: 'image/webp' } },
-                download: async () => realWebp
+    let staleAudioSent = false;
+    const originalStaleDownload = serializeUtils.downloadMediaMessage;
+    const originalStaleSend = audioStickerUtils.sendAudioSticker;
+    serializeUtils.downloadMediaMessage = async () => originalOpusAudio;
+    audioStickerUtils.sendAudioSticker = async () => {
+        staleAudioSent = true;
+        return { key: { id: 'wm_stale_reference' }, message: {} };
+    };
+    try {
+        await wmCmd.execute({
+            sock: {
+                sendMessage: async (jid, content) => {
+                    if (content.sticker) fallbackStickerSent = true;
+                    expirationNotice = content.text || expirationNotice;
+                    return { key: { id: 'wm_stale_reference' } };
+                }
             },
-            react: async () => {}
-        },
-        text: '',
-        audioStickerReferenceStore: expiredRefs
+            m: {
+                chat: '12345@s.whatsapp.net',
+                type: 'extendedTextMessage',
+                quoted: {
+                    id: 'expired-source',
+                    type: 'stickerMessage',
+                    message: { stickerMessage: { fileSha256: expiredHash, mimetype: 'image/webp' } },
+                    download: async () => realWebp
+                },
+                react: async () => {}
+            },
+            text: '',
+            audioStickerReferenceStore: expiredRefs
+        });
+    } finally {
+        serializeUtils.downloadMediaMessage = originalStaleDownload;
+        audioStickerUtils.sendAudioSticker = originalStaleSend;
+    }
+    const staleReference = expiredRefs.getBySticker({ fileSha256: expiredHash });
+    assert.strictEqual(staleReference.status, 'found', 'El almacén debe conservar la referencia aunque supere el TTL');
+    assert.strictEqual(staleReference.stale, true, 'Debe marcar la referencia antigua para diagnóstico');
+    assert.strictEqual(staleAudioSent, true, 'wm debe intentar reenviar el audio de una referencia antigua');
+    assert.strictEqual(fallbackStickerSent, false, 'No debe degradar a sticker normal solo por superar el TTL local');
+    assert.strictEqual(expirationNotice, '', 'No debe avisar que la referencia venció si aún se pudo usar');
+    console.log('  ✅ Prueba 9 superada: Referencia antigua conservada y reenviada con audio.');
+
+    // 10. Una referencia borrada por una versión antigua aún puede recuperarse del mensaje original en RAM
+    const legacyMessageId = 'wm_legacy_expired_reference';
+    const legacyHash = Buffer.alloc(32, 47);
+    recentMessagesManager.add({
+        key: { id: legacyMessageId, remoteJid: '12345@s.whatsapp.net', fromMe: true },
+        message: {
+            audioStickerMessage: {
+                message: {
+                    stickerMessage: {
+                        fileSha256: legacyHash,
+                        mimetype: 'image/webp',
+                        isAnimated: false,
+                        audioMessage: cachedAudio
+                    }
+                }
+            }
+        }
     });
-    assert.strictEqual(fallbackStickerSent, true, 'Si la referencia expiró, debe enviar el sticker por la ruta antigua');
-    assert(expirationNotice.includes('Reenvíalo') && expirationNotice.includes('20 minutos'), 'Debe avisar que la referencia venció');
+    let legacyAudioSent = false;
+    const originalLegacyDownload = serializeUtils.downloadMediaMessage;
+    const originalLegacySend = audioStickerUtils.sendAudioSticker;
+    serializeUtils.downloadMediaMessage = async () => originalOpusAudio;
+    audioStickerUtils.sendAudioSticker = async () => {
+        legacyAudioSent = true;
+        return { key: { id: 'wm_legacy_recovered' }, message: {} };
+    };
+    try {
+        await wmCmd.execute({
+            sock: { sendMessage: async () => ({ key: { id: 'wm_legacy_recovered' } }) },
+            m: {
+                chat: '12345@s.whatsapp.net',
+                type: 'extendedTextMessage',
+                quoted: {
+                    id: legacyMessageId,
+                    type: 'stickerMessage',
+                    message: { stickerMessage: { fileSha256: legacyHash, mimetype: 'image/webp' } },
+                    download: async () => realWebp
+                },
+                react: async () => {}
+            },
+            text: '',
+            audioStickerReferenceStore: {
+                extractStickerMessage: audioStickerReferenceStore.extractStickerMessage,
+                extractAudioStickerParts: audioStickerReferenceStore.extractAudioStickerParts,
+                getBySticker: () => ({ status: 'expired' }),
+                getByMessageId: () => ({ status: 'expired' }),
+                normalizeStickerHash: audioStickerReferenceStore.normalizeStickerHash,
+                captureMessage: () => false
+            }
+        });
+    } finally {
+        serializeUtils.downloadMediaMessage = originalLegacyDownload;
+        audioStickerUtils.sendAudioSticker = originalLegacySend;
+    }
+    assert.strictEqual(legacyAudioSent, true, 'Aunque falte la referencia persistente, debe intentar recuperarla del mensaje original reciente');
+    console.log('  ✅ Prueba 10 superada: Recuperación de referencia antigua desde el mensaje original en RAM.');
+
+    // 11. Una descarga que no es WebP se convierte antes de adjuntar el audio
+    const originalImageConversion = audioStickerUtils.imageToSquareSticker;
+    const originalSendForInvalidWebP = audioStickerUtils.sendAudioSticker;
+    const originalDownloadForInvalidWebP = serializeUtils.downloadMediaMessage;
+    const invalidStickerBytes = Buffer.from('payload-no-es-webp');
+    const invalidStickerMessage = {
+        mimetype: 'image/webp',
+        fileSha256: Buffer.alloc(32, 51),
+        isAnimated: false
+    };
+    const invalidAudioMessage = {
+        url: 'https://media.test/invalid-source.ogg',
+        seconds: 3,
+        mimetype: 'audio/ogg; codecs=opus'
+    };
+    let conversionInput = null;
+    let invalidWebpAudioSend = null;
+    audioStickerUtils.imageToSquareSticker = async buffer => {
+        conversionInput = buffer;
+        return realWebp;
+    };
+    audioStickerUtils.sendAudioSticker = async (sock, chat, options) => {
+        invalidWebpAudioSend = options;
+        return { key: { id: 'wm_converted_source' }, message: {} };
+    };
+    serializeUtils.downloadMediaMessage = async () => originalOpusAudio;
+    try {
+        await wmCmd.execute({
+            sock: { sendMessage: async () => ({ key: { id: 'wm_invalid_source' } }) },
+            m: {
+                chat: '12345@s.whatsapp.net',
+                type: 'extendedTextMessage',
+                quoted: {
+                    id: 'invalid-webp-source',
+                    type: 'stickerMessage',
+                    message: { stickerMessage: invalidStickerMessage },
+                    download: async () => invalidStickerBytes
+                },
+                react: async () => {}
+            },
+            text: '',
+            audioStickerReferenceStore: {
+                extractStickerMessage: () => invalidStickerMessage,
+                extractAudioStickerParts: () => ({
+                    stickerMessage: invalidStickerMessage,
+                    audioMessage: invalidAudioMessage,
+                    isAnimated: false
+                }),
+                normalizeStickerHash: () => 'test-hash',
+                captureMessage: () => true
+            }
+        });
+    } finally {
+        audioStickerUtils.imageToSquareSticker = originalImageConversion;
+        audioStickerUtils.sendAudioSticker = originalSendForInvalidWebP;
+        serializeUtils.downloadMediaMessage = originalDownloadForInvalidWebP;
+    }
+    assert.strictEqual(conversionInput, invalidStickerBytes, 'Un buffer sin cabecera RIFF debe entrar por conversión y no por writeExif');
+    assert.strictEqual(invalidWebpAudioSend?.stickerBuffer, realWebp, 'AudioSticker debe recibir el WebP válido convertido');
+
+    // 12. Si node-webpmux rechaza un WebP que pasó la firma, .wm debe convertirlo en lugar de enviar el original
+    const originalWriteExif = mediaUtils.writeExif;
+    const originalImageConversionStrict = audioStickerUtils.imageToSquareSticker;
+    const originalSendStrict = audioStickerUtils.sendAudioSticker;
+    const originalDownloadStrict = serializeUtils.downloadMediaMessage;
+    let strictConversionInput = null;
+    let strictAudioStickerSend = null;
+    mediaUtils.writeExif = async () => { throw new Error('Bad header (not RIFF)'); };
+    audioStickerUtils.imageToSquareSticker = async buffer => {
+        strictConversionInput = buffer;
+        return realWebp;
+    };
+    audioStickerUtils.sendAudioSticker = async (sock, chat, options) => {
+        strictAudioStickerSend = options;
+        return { key: { id: 'wm_strict_exif_recovery' }, message: {} };
+    };
+    serializeUtils.downloadMediaMessage = async () => originalOpusAudio;
+    try {
+        await wmCmd.execute({
+            sock: { sendMessage: async () => ({ key: { id: 'wm_strict_exif_recovery' } }) },
+            m: {
+                chat: '12345@s.whatsapp.net',
+                type: 'extendedTextMessage',
+                quoted: {
+                    id: 'strict-exif-source',
+                    type: 'stickerMessage',
+                    message: { stickerMessage: { ...invalidStickerMessage, fileSha256: Buffer.alloc(32, 52) } },
+                    download: async () => realWebp
+                },
+                react: async () => {}
+            },
+            text: '',
+            audioStickerReferenceStore: {
+                extractStickerMessage: () => ({ ...invalidStickerMessage, fileSha256: Buffer.alloc(32, 52) }),
+                extractAudioStickerParts: () => ({
+                    stickerMessage: { ...invalidStickerMessage, fileSha256: Buffer.alloc(32, 52) },
+                    audioMessage: invalidAudioMessage,
+                    isAnimated: false
+                }),
+                normalizeStickerHash: () => 'strict-test-hash',
+                captureMessage: () => true
+            }
+        });
+    } finally {
+        mediaUtils.writeExif = originalWriteExif;
+        audioStickerUtils.imageToSquareSticker = originalImageConversionStrict;
+        audioStickerUtils.sendAudioSticker = originalSendStrict;
+        serializeUtils.downloadMediaMessage = originalDownloadStrict;
+    }
+    assert.strictEqual(strictConversionInput, realWebp, 'Si writeExif falla, debe pasar el WebP al conversor');
+    assert.strictEqual(strictAudioStickerSend?.stickerBuffer, realWebp, 'No debe adjuntar audio al buffer original que writeExif rechazó');
+
+    // 13. Si falla la optimización, aún se intenta AudioSticker con el original válido menor de 1 MB
+    const originalWriteExifFallback = mediaUtils.writeExif;
+    const originalVideoConversionFallback = audioStickerUtils.videoToSquareSticker;
+    const originalAudioSendFallback = audioStickerUtils.sendAudioSticker;
+    const originalAudioDownloadFallback = serializeUtils.downloadMediaMessage;
+    const largeOriginalWebp = Buffer.concat([realWebp, Buffer.alloc(950 * 1024 - realWebp.length)]);
+    let fallbackAudioStickerSend = null;
+    let fallbackPlainStickerSent = false;
+    let fallbackText = '';
+    mediaUtils.writeExif = async () => largeOriginalWebp;
+    audioStickerUtils.videoToSquareSticker = async () => { throw new Error('límite de tiempo agotado'); };
+    audioStickerUtils.sendAudioSticker = async (sock, chat, options) => {
+        fallbackAudioStickerSend = options;
+        return { key: { id: 'wm_audio_original_fallback' }, message: {} };
+    };
+    serializeUtils.downloadMediaMessage = async () => originalOpusAudio;
+    try {
+        await wmCmd.execute({
+            sock: {
+                sendMessage: async (jid, content) => {
+                    if (content.sticker) fallbackPlainStickerSent = true;
+                    fallbackText = content.text || fallbackText;
+                    return { key: { id: 'wm_audio_original_fallback' } };
+                }
+            },
+            m: {
+                chat: '12345@s.whatsapp.net',
+                type: 'extendedTextMessage',
+                quoted: {
+                    id: 'wm_original_audio_fallback',
+                    type: 'stickerMessage',
+                    message: { stickerMessage: { mimetype: 'image/webp', isAnimated: true } },
+                    download: async () => realWebp
+                },
+                react: async () => {}
+            },
+            text: '',
+            audioStickerReferenceStore: {
+                extractStickerMessage: () => ({ mimetype: 'image/webp', isAnimated: true, fileSha256: Buffer.alloc(32, 53) }),
+                extractAudioStickerParts: () => ({
+                    stickerMessage: { mimetype: 'image/webp', isAnimated: true, fileSha256: Buffer.alloc(32, 53) },
+                    audioMessage: { ...invalidAudioMessage, seconds: 5 },
+                    isAnimated: true
+                }),
+                normalizeStickerHash: () => 'audio-fallback-hash',
+                captureMessage: () => true
+            }
+        });
+    } finally {
+        mediaUtils.writeExif = originalWriteExifFallback;
+        audioStickerUtils.videoToSquareSticker = originalVideoConversionFallback;
+        audioStickerUtils.sendAudioSticker = originalAudioSendFallback;
+        serializeUtils.downloadMediaMessage = originalAudioDownloadFallback;
+    }
+    assert(fallbackAudioStickerSend, 'Debe intentar el envío con audio tras fallar la optimización');
+    assert.strictEqual(fallbackAudioStickerSend.stickerBuffer, largeOriginalWebp, 'Debe usar el original válido bajo 1 MB');
+    assert.strictEqual(fallbackPlainStickerSent, false, 'No debe degradar a sticker normal si el AudioSticker pudo enviarse');
+    assert.strictEqual(fallbackText, '', 'No debe mostrar el aviso de pérdida de audio si el envío con audio funcionó');
+
     cachedRefs.dispose();
     expiredRefs.dispose();
-    console.log('  ✅ Prueba 9 superada: Referencia expirada no se reutiliza y se informa al usuario.');
+    console.log('  ✅ Prueba 11 superada: La descarga sin cabecera WebP se convierte antes de enviarse con audio.');
+    console.log('  ✅ Prueba 12 superada: Un rechazo de node-webpmux fuerza la conversión antes del envío con audio.');
+    console.log('  ✅ Prueba 13 superada: Si falla la optimización, usa el original válido para intentar enviar el audio.');
 }
 
 runAsyncTests().then(() => {

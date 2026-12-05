@@ -5,7 +5,7 @@
  * Respondiendo a imagen, video o sticker (o enviando imagen/video con caption .stickeraudio):
  * Prioridad de origen del audio:
  * 1. Si hay un audio guardado con .stcaudio para chat + usuario (vigente 2 min), lo usa y lo borra tras usarlo.
- * 2. Si es un VIDEO con audio audible (volumedetect): toma primeros 5s -> sticker animado + audio 5s y lo envía.
+ * 2. Si es un VIDEO con audio audible (volumedetect): intenta hasta 10s y sincroniza sticker/audio.
  * 3. Si el video no tiene audio o está en silencio: prepara el sticker, lo guarda en sesión pendiente (2 min)
  *    y pide al usuario que responda con una nota de voz.
  * 4. Si es IMAGEN o STICKER existente sin audio guardado: prepara/conserva el sticker, guarda sesión pendiente
@@ -95,6 +95,7 @@ module.exports = {
             // ── PRIORIDAD 1: Hay audio guardado vigente con .stcaudio ──
             if (savedAudio && savedAudio.audioBuffer) {
                 let stickerBuffer;
+                let audioBuffer = savedAudio.audioBuffer;
                 let isAnimated = false;
 
                 if (isSticker) {
@@ -108,14 +109,21 @@ module.exports = {
                     stickerBuffer = await imageToSquareSticker(mediaBuffer, metadata);
                     isAnimated = false;
                 } else {
-                    // Video con audio guardado manual -> recortar a máx 10s
-                    stickerBuffer = await videoToSquareSticker(mediaBuffer, 10, metadata);
+                    // Video con audio guardado manual -> adaptar duración hasta 10s.
+                    const converted = await videoToSquareSticker(mediaBuffer, 10, metadata, {
+                        adaptive: true,
+                        returnDetails: true
+                    });
+                    stickerBuffer = converted.stickerBuffer;
+                    if (converted.duration < 10) {
+                        audioBuffer = await convertAudioToOpus(audioBuffer, converted.duration);
+                    }
                     isAnimated = true;
                 }
 
                 await sendAudioSticker(sock, chat, {
                     stickerBuffer,
-                    audioBuffer: savedAudio.audioBuffer,
+                    audioBuffer,
                     isAnimated,
                     expiration
                     // Sin quotedMsg: causa crash en normalizeMessageContent con audioStickerMessage
@@ -132,14 +140,16 @@ module.exports = {
                 const { hasAudibleAudio } = await detectVideoAudio(mediaBuffer);
 
                 if (hasAudibleAudio) {
-                    // Prioridad 2: Video con audio audible -> primeros 5s sticker animado + audio 5s
-                    const [stickerBuffer, opusAudio] = await Promise.all([
-                        videoToSquareSticker(mediaBuffer, 5, metadata),
-                        convertAudioToOpus(mediaBuffer, 5)
-                    ]);
+                    // Prioridad 2: intenta hasta 10s; si la compresión recorta el sticker,
+                    // usa exactamente ese mismo límite para extraer el audio.
+                    const converted = await videoToSquareSticker(mediaBuffer, 10, metadata, {
+                        adaptive: true,
+                        returnDetails: true
+                    });
+                    const opusAudio = await convertAudioToOpus(mediaBuffer, converted.duration);
 
                     await sendAudioSticker(sock, chat, {
-                        stickerBuffer,
+                        stickerBuffer: converted.stickerBuffer,
                         audioBuffer: opusAudio,
                         isAnimated: true,
                         expiration
@@ -151,12 +161,15 @@ module.exports = {
                 }
 
                 // Prioridad 3: Video sin pista de audio o en silencio -> sesión pendiente
-                const stickerBuffer = await videoToSquareSticker(mediaBuffer, 5, metadata);
-                savePendingStickerSession(chat, sender, stickerBuffer, true, expiration);
+                const converted = await videoToSquareSticker(mediaBuffer, 10, metadata, {
+                    adaptive: true,
+                    returnDetails: true
+                });
+                savePendingStickerSession(chat, sender, converted.stickerBuffer, true, expiration, converted.duration);
 
                 await m.react('🎙️');
                 return await m.reply(
-                    '🔇 Este video no tiene audio audible. Tu sticker animado ya está listo.\n' +
+                    `🔇 Este video no tiene audio audible. Tu sticker animado de hasta ${converted.duration}s ya está listo.\n` +
                     '👉 Ahora envía una *nota de voz* (o responde a un audio con *.stcaudio*) en los próximos 2 minutos para agregarle sonido.'
                 );
             }

@@ -8,7 +8,8 @@ const crypto = require('crypto');
 const {
     createAudioStickerReferenceStore,
     extractAudioStickerParts,
-    AUDIO_STICKER_REF_TTL_MS
+    AUDIO_STICKER_REF_TTL_MS,
+    MAX_AUDIO_STICKER_REFS
 } = require('../lib/audioStickerRefs');
 
 async function run() {
@@ -73,19 +74,26 @@ async function run() {
         assert.ok(!serialized.includes('do not persist extra audio fields'));
 
         now += AUDIO_STICKER_REF_TTL_MS + 1;
-        const expired = store.getByMessageId('source-message');
-        assert.strictEqual(expired.status, 'expired');
-        assert.strictEqual(expired.audioMessage, undefined, 'No debe entregar referencias de medios expiradas');
+        const stale = store.getByMessageId('source-message');
+        assert.strictEqual(stale.status, 'found', 'Una referencia vieja debe seguir disponible para intentar descargar el audio');
+        assert.strictEqual(stale.stale, true, 'Debe identificar referencias que superaron el TTL informativo');
+        assert.deepStrictEqual(stale.audioMessage.mediaKey, mediaKey, 'No debe borrar los datos necesarios para descargar el audio');
+        await store.flush();
+        const restoredStore = createAudioStickerReferenceStore({ filePath, now: () => now });
+        const restoredStale = restoredStore.getByMessageId('source-message');
+        assert.strictEqual(restoredStale.status, 'found', 'Una referencia antigua debe sobrevivir al reinicio del bot');
+        assert.deepStrictEqual(restoredStale.audioMessage.mediaKey, mediaKey);
+        restoredStore.dispose();
 
-        for (let i = 0; i < 55; i++) {
+        for (let i = 0; i < MAX_AUDIO_STICKER_REFS + 5; i++) {
             store.rememberSticker({ fileSha256: Buffer.alloc(32, i + 30) }, {
                 mediaKey: Buffer.alloc(32, i + 50),
                 seconds: 1,
                 mimetype: 'audio/ogg; codecs=opus'
             }, false, `message-${i}`);
         }
-        assert.ok(store.size <= 50, 'El almacén debe limitarse a 50 referencias');
-        console.log('✅ Referencias de audio: captura por hash, persistencia, TTL y límite de 50 verificados.');
+        assert.ok(store.size <= MAX_AUDIO_STICKER_REFS, `El almacén debe limitarse a ${MAX_AUDIO_STICKER_REFS} referencias`);
+        console.log(`✅ Referencias de audio: persistencia, retención de referencias viejas y límite de ${MAX_AUDIO_STICKER_REFS} verificadas.`);
     } finally {
         await store.flush();
         store.dispose();

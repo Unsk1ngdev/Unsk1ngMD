@@ -67,8 +67,6 @@ module.exports = {
                 '--merge-output-format', 'mp4',
                 '--no-playlist',
                 '--no-warnings',
-                '--extractor-args', 'youtube:player_client=android,ios',
-                '--user-agent', 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
                 '--no-check-certificates',
                 '--prefer-free-formats',
                 '-o', rawOutputTemplate,

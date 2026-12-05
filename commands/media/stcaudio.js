@@ -47,7 +47,9 @@ async function completePendingWithAudio(sock, m, pending) {
             return await m.reply('❌ No se pudo descargar el audio o nota de voz.');
         }
 
-        const opusAudio = await convertAudioToOpus(rawAudio, 10);
+        const pendingDuration = Number(pending.duration);
+        const maxAudioSeconds = pendingDuration > 0 ? Math.min(10, pendingDuration) : 10;
+        const opusAudio = await convertAudioToOpus(rawAudio, maxAudioSeconds);
         const expiration = pending.expiration || getEphemeralExpiration(m);
 
         await sendAudioSticker(sock, chat, {
