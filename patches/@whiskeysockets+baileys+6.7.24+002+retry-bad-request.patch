@@ -1,0 +1,31 @@
+diff --git a/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js b/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js
+index c46b096..d0e2567 100644
+--- a/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js
++++ b/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js
+@@ -97,8 +97,15 @@ export const makeMessagesRecvSocket = (config) => {
+         const { account, signedPreKey, signedIdentityKey: identityKey } = authState.creds;
+         if (retryCount === 1) {
+             //request a resend via phone
+-            const msgId = await requestPlaceholderResend(msgKey);
+-            logger.debug(`sendRetryRequest: requested placeholder resend for message ${msgId}`);
++            try {
++                const resendMsgId = await requestPlaceholderResend(msgKey);
++                logger.debug(`sendRetryRequest: requested placeholder resend for message ${resendMsgId}`);
++            }
++            catch (error) {
++                const isBadRequest = error?.message === 'bad-request' || error?.output?.statusCode === 400;
++                const log = isBadRequest ? logger.debug : logger.warn;
++                log({ error, msgId }, 'placeholder resend request failed; continuing with retry receipt');
++            }
+         }
+         const deviceIdentity = encodeSignedDeviceIdentity(account, true);
+         await authState.keys.transaction(async () => {
+@@ -666,6 +673,8 @@ export const makeMessagesRecvSocket = (config) => {
+                             else {
+                                 logger.debug({ node }, 'connection closed, ignoring retry req');
+                             }
++                        }).catch(error => {
++                            logger.warn({ error, messageId: node.attrs.id }, 'failed to send message retry request');
+                         });
+                     }
+                     else {

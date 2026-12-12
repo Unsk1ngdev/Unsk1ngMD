@@ -11,6 +11,8 @@ const logger = require('../lib/logger');
 const { handleMessage } = require('../handlers/messageHandler');
 const { handleGroupUpdate } = require('../handlers/groupHandler');
 const recentMessagesManager = require('../lib/recentMessages');
+const stickerReactions = require('../lib/stickerReactions');
+const { resolveWaVersion } = require('../lib/waVersion');
 
 // Mapa global de sub-bots activos en memoria
 global.subBots = global.subBots || new Map();
@@ -52,8 +54,12 @@ const createSubBotSocket = async ({ cleanNumber, sock, chatJid, isReconnect = fa
             }
         }
 
-        // 3. Instanciar socket con parámetros estables requeridos
+        // 3. Usar la revisión viva de WhatsApp Web para evitar rechazos 405.
+        const waVersion = await resolveWaVersion();
+
+        // 4. Instanciar socket con parámetros estables requeridos
         const subSock = makeWASocket({
+            version: waVersion.version,
             auth: {
                 creds: state.creds,
                 keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' }))
@@ -70,7 +76,13 @@ const createSubBotSocket = async ({ cleanNumber, sock, chatJid, isReconnect = fa
             getMessage: async (key) => recentMessagesManager.getMessage(key)
         });
 
-        // 4. Guardar credenciales obligatoriamente
+        subSock.ev.on('messages.reaction', async (events) => {
+            for (const event of events || []) {
+                await stickerReactions.handleReaction(subSock, event);
+            }
+        });
+
+        // 5. Guardar credenciales obligatoriamente
         subSock.ev.on('creds.update', saveCreds);
 
         // 5. Manejo del ciclo de vida y eventos de conexión

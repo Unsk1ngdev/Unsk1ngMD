@@ -563,10 +563,14 @@ async function runAsyncTests() {
     const originalAudioDownloadFallback = serializeUtils.downloadMediaMessage;
     const largeOriginalWebp = Buffer.concat([realWebp, Buffer.alloc(950 * 1024 - realWebp.length)]);
     let fallbackAudioStickerSend = null;
+    let normalizationOptions = null;
     let fallbackPlainStickerSent = false;
     let fallbackText = '';
     mediaUtils.writeExif = async () => largeOriginalWebp;
-    audioStickerUtils.videoToSquareSticker = async () => { throw new Error('límite de tiempo agotado'); };
+    audioStickerUtils.videoToSquareSticker = async (_buffer, _seconds, _metadata, options) => {
+        normalizationOptions = options;
+        throw new Error('límite de tiempo agotado');
+    };
     audioStickerUtils.sendAudioSticker = async (sock, chat, options) => {
         fallbackAudioStickerSend = options;
         return { key: { id: 'wm_audio_original_fallback' }, message: {} };
@@ -611,6 +615,7 @@ async function runAsyncTests() {
         serializeUtils.downloadMediaMessage = originalAudioDownloadFallback;
     }
     assert(fallbackAudioStickerSend, 'Debe intentar el envío con audio tras fallar la optimización');
+    assert.strictEqual(normalizationOptions?.maxProcessingMs, audioStickerUtils.DEFAULT_MEDIA_PROCESSING_TIMEOUT_MS, 'La normalización de .wm debe usar el límite ampliado de procesamiento');
     assert.strictEqual(fallbackAudioStickerSend.stickerBuffer, largeOriginalWebp, 'Debe usar el original válido bajo 1 MB');
     assert.strictEqual(fallbackPlainStickerSent, false, 'No debe degradar a sticker normal si el AudioSticker pudo enviarse');
     assert.strictEqual(fallbackText, '', 'No debe mostrar el aviso de pérdida de audio si el envío con audio funcionó');

@@ -5,7 +5,6 @@ const {
     default: makeWASocket,
     useMultiFileAuthState,
     DisconnectReason,
-    fetchLatestBaileysVersion,
     makeCacheableSignalKeyStore,
     Browsers
 } = require('@whiskeysockets/baileys');
@@ -30,6 +29,9 @@ const connectionManager = require('./lib/connectionManager');
 const recentMessagesManager = require('./lib/recentMessages');
 const audioStickerRefs = require('./lib/audioStickerRefs');
 const userNames = require('./lib/userNames');
+const stickerReactions = require('./lib/stickerReactions');
+const { resolveWaVersion } = require('./lib/waVersion');
+const { createPairingCodeRequester } = require('./lib/pairingCode');
 
 // Marca de tiempo de arranque del proceso del bot (en segundos)
 const botStartTime = Math.floor(Date.now() / 1000);
@@ -232,19 +234,9 @@ const startBot = async () => {
         logger.info('Sesión enlazada o en proceso de vinculación detectada. Conectando...');
     }
 
-    let version = global.cachedBaileysVersion || [2, 3000, 1043857760];
-    if (!global.cachedBaileysVersion) {
-        try {
-            const vResult = await Promise.race([
-                fetchLatestBaileysVersion(),
-                new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000))
-            ]);
-            if (vResult?.version) {
-                version = vResult.version;
-                global.cachedBaileysVersion = version;
-            }
-        } catch (_) {}
-    }
+    const waVersion = await resolveWaVersion();
+    const version = waVersion.version;
+    logger.info(`[BAILEYS] Versión de WhatsApp Web ${version.join('.')} (${waVersion.source}).`);
 
     // 4. Inicialización optimizada de Baileys Socket (< 250MB RAM)
     sock = makeWASocket({
@@ -270,46 +262,31 @@ const startBot = async () => {
     global.mainSock = sock;
 
     // 5. Manejo del código de emparejamiento interactivo (Sincronizado con el estado real del WebSocket)
-    if (!isSessionActive && authMethod === '2' && !sock.authState.creds.registered && !global.pairingCodeDone) {
-        (async () => {
-            try {
-                // Esperar a que el WebSocket complete la apertura física
-                let waited = 0;
-                while ((!sock.ws || !sock.ws.isOpen) && waited < 12000) {
-                    await new Promise(res => setTimeout(res, 250));
-                    waited += 250;
-                }
+    const pairingCodeRequester = authMethod === '2' && !isSessionActive
+        ? createPairingCodeRequester(sock, pairingNumber)
+        : null;
 
-                // Pausa de 2.5s para permitir que el handshake Noise y el intercambio inicial concluyan
-                await new Promise(res => setTimeout(res, 2500));
-
-                if (sock.authState?.creds?.registered || global.pairingCodeDone) return;
-
-                logger.info(`[VINCULACIÓN] Solicitando código de emparejamiento para: +${pairingNumber}...`);
-                const code = await sock.requestPairingCode(pairingNumber);
-                if (code) {
-                    global.pairingCodeDone = true;
-                    const formattedCode = code?.match(/.{1,4}/g)?.join('-') || code;
-
-                    console.log('\n' + chalk.cyan.bold('╭───────────────────────────────────────────────╮'));
-                    console.log(chalk.cyan.bold('│ ') + chalk.white.bold('        🔑 CÓDIGO DE VINCULACIÓN:             ') + chalk.cyan.bold('│'));
-                    console.log(chalk.cyan.bold('│                                               │'));
-                    console.log(chalk.cyan.bold('│ ') + chalk.yellow.bold(`              👉  ${formattedCode}  👈              `) + chalk.cyan.bold('│'));
-                    console.log(chalk.cyan.bold('│                                               │'));
-                    console.log(chalk.cyan.bold('╰───────────────────────────────────────────────╯\n'));
-                    console.log(chalk.white(' Código listo para copiar: ') + chalk.bgBlack.white.bold(` ${formattedCode} `) + '\n');
-                    console.log(chalk.cyan('👉 Abre WhatsApp > Dispositivos vinculados > Vincular con el número de teléfono e ingresa este código.\n'));
-                }
-            } catch (err) {
-                logger.error('Error al generar código de emparejamiento:', err.message);
-                console.log(chalk.yellow('💡 Comprueba que tu número esté bien escrito y que tengas conexión de red estable.'));
-            }
-        })();
-    }
-
-    // 6. Eventos de Conexión y Reconexión Automática Controlada
     sock.ev.on('connection.update', async (update) => {
         const { connection, lastDisconnect, qr } = update;
+        if (
+            pairingCodeRequester?.canRequest &&
+            !sock.authState?.creds?.registered && (connection === 'connecting' || qr)
+        ) {
+            try {
+                const formattedCode = await pairingCodeRequester.request();
+                if (formattedCode) {
+                    global.pairingCodeDone = true;
+                    console.log('\n' + chalk.cyan.bold('╭──────────────────────────────────────╮'));
+                    console.log(chalk.cyan.bold('│ 🔑 CÓDIGO DE VINCULACIÓN:             │'));
+                    console.log(chalk.cyan.bold('│ ') + chalk.yellow.bold(formattedCode.padStart(21).padEnd(37)) + chalk.cyan.bold('│'));
+                    console.log(chalk.cyan.bold('╰──────────────────────────────────────╯'));
+                    console.log(chalk.cyan('Abre WhatsApp > Dispositivos vinculados > Vincular con el número de teléfono e ingresa el código.\n'));
+                }
+            } catch (err) {
+                console.error(chalk.red(`[VINCULACIÓN] Falló el intento ${pairingCodeRequester.attempts}/${pairingCodeRequester.maxAttempts} de solicitar el código:`), err.message);
+            }
+        }
+
 
         if (qr && authMethod === '1' && !isSessionActive) {
             console.log(chalk.cyan('\n📷 Escanea este código QR con WhatsApp:'));
@@ -452,6 +429,13 @@ const startBot = async () => {
             }
         } catch (err) {
             logger.error('Error procesando messages.upsert:', err);
+        }
+    });
+
+    // Las reacciones llegan por este evento separado de messages.upsert.
+    sock.ev.on('messages.reaction', async (events) => {
+        for (const event of events || []) {
+            await stickerReactions.handleReaction(sock, event);
         }
     });
 

@@ -1,0 +1,56 @@
+diff --git a/node_modules/libsignal/src/session_cipher.js b/node_modules/libsignal/src/session_cipher.js
+--- a/node_modules/libsignal/src/session_cipher.js
++++ b/node_modules/libsignal/src/session_cipher.js
+@@ -157,6 +157,8 @@ class SessionCipher {
+         }
+-        console.error("Failed to decrypt message with any known session...");
+-        for (const e of errs) {
+-            console.error("Session error:" + e, e.stack);
+-        }
++        if (process.env.LIBSIGNAL_DEBUG === '1') {
++            console.error("Failed to decrypt message with any known session...");
++            for (const e of errs) {
++                console.error("Session error:" + e, e.stack);
++            }
++        }
+         throw new errors.SessionError("No matching sessions found for message");
+@@ -184,5 +184,5 @@
+                 // a full SessionError response.
+-                console.warn("Decrypted message with closed session.");
++                if (process.env.LIBSIGNAL_DEBUG === '1') console.warn("Decrypted message with closed session.");
+             }
+             await this.storeRecord(record);
+             return result.plaintext;
+diff --git a/node_modules/libsignal/src/session_builder.js b/node_modules/libsignal/src/session_builder.js
+--- a/node_modules/libsignal/src/session_builder.js
++++ b/node_modules/libsignal/src/session_builder.js
+@@ -71,4 +71,4 @@
+         const existingOpenSession = record.getOpenSession();
+         if (existingOpenSession) {
+-            console.warn("Closing open session in favor of incoming prekey bundle");
++            if (process.env.LIBSIGNAL_DEBUG === '1') console.warn("Closing open session in favor of incoming prekey bundle");
+             record.closeSession(existingOpenSession);
+diff --git a/node_modules/libsignal/src/session_record.js b/node_modules/libsignal/src/session_record.js
+--- a/node_modules/libsignal/src/session_record.js
++++ b/node_modules/libsignal/src/session_record.js
+@@ -267,16 +267,16 @@ class SessionRecord {
+     closeSession(session) {
+         if (this.isClosed(session)) {
+-            console.warn("Session already closed", session);
++            if (process.env.LIBSIGNAL_DEBUG === '1') console.warn("Session already closed", session);
+             return;
+         }
+-        console.info("Closing session:", session);
++        if (process.env.LIBSIGNAL_DEBUG === '1') console.info("Closing session:", session);
+         session.indexInfo.closed = Date.now();
+     }
+ 
+     openSession(session) {
+         if (!this.isClosed(session)) {
+-            console.warn("Session already open");
++            if (process.env.LIBSIGNAL_DEBUG === '1') console.warn("Session already open");
+         }
+-        console.info("Opening session:", session);
++        if (process.env.LIBSIGNAL_DEBUG === '1') console.info("Opening session:", session);
+         session.indexInfo.closed = -1;
+     }

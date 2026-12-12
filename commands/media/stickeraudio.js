@@ -21,7 +21,8 @@ const {
     detectVideoAudio,
     imageToSquareSticker,
     videoToSquareSticker,
-    sendAudioSticker
+    sendAudioSticker,
+    DEFAULT_MEDIA_PROCESSING_TIMEOUT_MS
 } = require('../../lib/audioSticker');
 const { isFfmpegAvailable } = require('../../lib/ffmpeg');
 const logger = require('../../lib/logger');
@@ -112,7 +113,8 @@ module.exports = {
                     // Video con audio guardado manual -> adaptar duración hasta 10s.
                     const converted = await videoToSquareSticker(mediaBuffer, 10, metadata, {
                         adaptive: true,
-                        returnDetails: true
+                        returnDetails: true,
+                        maxProcessingMs: DEFAULT_MEDIA_PROCESSING_TIMEOUT_MS
                     });
                     stickerBuffer = converted.stickerBuffer;
                     if (converted.duration < 10) {
@@ -144,7 +146,8 @@ module.exports = {
                     // usa exactamente ese mismo límite para extraer el audio.
                     const converted = await videoToSquareSticker(mediaBuffer, 10, metadata, {
                         adaptive: true,
-                        returnDetails: true
+                        returnDetails: true,
+                        maxProcessingMs: DEFAULT_MEDIA_PROCESSING_TIMEOUT_MS
                     });
                     const opusAudio = await convertAudioToOpus(mediaBuffer, converted.duration);
 
@@ -163,7 +166,8 @@ module.exports = {
                 // Prioridad 3: Video sin pista de audio o en silencio -> sesión pendiente
                 const converted = await videoToSquareSticker(mediaBuffer, 10, metadata, {
                     adaptive: true,
-                    returnDetails: true
+                    returnDetails: true,
+                    maxProcessingMs: DEFAULT_MEDIA_PROCESSING_TIMEOUT_MS
                 });
                 savePendingStickerSession(chat, sender, converted.stickerBuffer, true, expiration, converted.duration);
 

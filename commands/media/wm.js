@@ -221,7 +221,12 @@ module.exports = {
                                 mediaBuffer,
                                 10,
                                 { packname, author },
-                                { adaptive: true, returnDetails: true, maxProcessingMs: 25000, strictExif: true }
+                                {
+                                    adaptive: true,
+                                    returnDetails: true,
+                                    maxProcessingMs: audioStickerUtils.DEFAULT_MEDIA_PROCESSING_TIMEOUT_MS,
+                                    strictExif: true
+                                }
                             );
                             stickerBuffer = converted?.stickerBuffer;
                             normalizedStickerDuration = Number(converted?.duration) || 0;
@@ -229,7 +234,10 @@ module.exports = {
                             stickerBuffer = await audioStickerUtils.imageToSquareSticker(
                                 mediaBuffer,
                                 { packname, author },
-                                { maxProcessingMs: 25000, strictExif: true }
+                                {
+                                    maxProcessingMs: audioStickerUtils.DEFAULT_MEDIA_PROCESSING_TIMEOUT_MS,
+                                    strictExif: true
+                                }
                             );
                         }
                         stickerWasConverted = true;
@@ -242,7 +250,12 @@ module.exports = {
                             mediaBuffer,
                             10,
                             { packname, author },
-                            { adaptive: true, returnDetails: true, maxProcessingMs: 25000, strictExif: true }
+                            {
+                                adaptive: true,
+                                returnDetails: true,
+                                maxProcessingMs: audioStickerUtils.DEFAULT_MEDIA_PROCESSING_TIMEOUT_MS,
+                                strictExif: true
+                            }
                         );
                         stickerBuffer = converted?.stickerBuffer;
                         normalizedStickerDuration = Number(converted?.duration) || 0;
@@ -251,7 +264,10 @@ module.exports = {
                         stickerBuffer = await audioStickerUtils.imageToSquareSticker(
                             mediaBuffer,
                             { packname, author },
-                            { maxProcessingMs: 25000, strictExif: true }
+                            {
+                                maxProcessingMs: audioStickerUtils.DEFAULT_MEDIA_PROCESSING_TIMEOUT_MS,
+                                strictExif: true
+                            }
                         );
                         stickerWasConverted = true;
                     }
@@ -285,7 +301,12 @@ module.exports = {
                                 mediaBuffer,
                                 10,
                                 { packname, author },
-                                { adaptive: true, returnDetails: true, maxProcessingMs: 25000, strictExif: true }
+                                {
+                                    adaptive: true,
+                                    returnDetails: true,
+                                    maxProcessingMs: audioStickerUtils.DEFAULT_MEDIA_PROCESSING_TIMEOUT_MS,
+                                    strictExif: true
+                                }
                             );
                             if (!normalized?.stickerBuffer || normalized.stickerBuffer.length >= 1024 * 1024) {
                                 throw new Error('La conversión no produjo un sticker menor de 1 MB.');
@@ -296,7 +317,10 @@ module.exports = {
                             const normalized = await audioStickerUtils.imageToSquareSticker(
                                 mediaBuffer,
                                 { packname, author },
-                                { maxProcessingMs: 25000, strictExif: true }
+                                {
+                                    maxProcessingMs: audioStickerUtils.DEFAULT_MEDIA_PROCESSING_TIMEOUT_MS,
+                                    strictExif: true
+                                }
                             );
                             if (!normalized || normalized.length >= 1024 * 1024) {
                                 throw new Error('La conversión no produjo un sticker menor de 1 MB.');
